@@ -8,10 +8,16 @@ Examples::
     trajectopy align estimate.traj --ref reference.traj -o aligned.traj
     trajectopy convert poses.kitti --to tum -o poses.tum
     trajectopy info recording.bag
+    trajectopy ate estimate.traj --ref reference.traj --json
+
+With ``--json``, a command prints a single JSON document to stdout instead of text (log messages go to stderr), and
+an error is printed as ``{"error": "...", "command": "..."}`` with the same exit code as without ``--json``.
 """
 
 import argparse
+import json
 import logging
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -72,6 +78,90 @@ def load_plot_settings(path: str | None):
     return PlotSettings.from_file(path) if path else PlotSettings()
 
 
+# ------------------------------------------------------------------------------------------------- json
+
+
+def _json_value(value):
+    """A JSON-compatible version of a scalar: NaN, pandas NA and missing values become None."""
+    if value is None:
+        return None
+    if hasattr(value, "item"):  # numpy scalars
+        value = value.item()
+    if isinstance(value, float):
+        return None if math.isnan(value) or math.isinf(value) else value
+    if isinstance(value, (bool, int, str)):
+        return value
+    try:
+        import pandas as pd
+
+        if pd.isna(value):
+            return None
+    except (ImportError, TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def _table_records(table) -> list[dict]:
+    """The rows of a summary table as dictionaries, with the name first and the column names as keys."""
+    return [
+        {"name": str(name), **{str(column): _json_value(value) for column, value in row.items()}}
+        for name, row in table.astype(object).iterrows()
+    ]
+
+
+def _trajectory_dict(trajectory, path: str | None = None) -> dict:
+    data = {
+        "name": trajectory.name,
+        "poses": len(trajectory),
+        "has_orientation": bool(trajectory.has_orientation),
+        "epsg": _json_value(trajectory.positions.epsg),
+        "length [m]": _json_value(trajectory.total_length),
+        "data_rate [Hz]": _json_value(trajectory.data_rate),
+        "index": trajectory.index_label,
+    }
+    return {"file": path, **data} if path is not None else data
+
+
+def _parameter_dicts(parameters) -> list[dict]:
+    """The enabled parameters with their value and standard deviation (rotations in degrees)."""
+    from dataclasses import fields
+
+    from trajectopy.core.parameters import Parameter
+    from trajectopy.utils.definitions import Unit
+
+    units = {Unit.METER: ("m", 1.0), Unit.RADIAN: ("deg", 180.0 / math.pi), Unit.SECOND: ("s", 1.0)}
+    entries = []
+    for field in fields(parameters):
+        parameter = getattr(parameters, field.name)
+        if not isinstance(parameter, Parameter) or not parameter.enabled:
+            continue
+        unit, factor = units.get(parameter.unit, ("", 1.0))
+        # no standard deviation for an invalid variance, e.g. of a parameter that the data does not determine
+        std = math.sqrt(parameter.variance) * factor if parameter.variance >= 0 else None
+        entries.append(
+            {
+                "name": parameter.name,
+                "value": _json_value(parameter.value * factor),
+                "std": _json_value(std),
+                "unit": unit,
+            }
+        )
+    return entries
+
+
+def _alignment_dict(alignment) -> dict:
+    return {
+        "name": alignment.name,
+        "converged": bool(alignment.converged),
+        "parameters": _parameter_dicts(alignment.position_parameters)
+        + _parameter_dicts(alignment.rotation_parameters),
+    }
+
+
+def _print_json(data: dict) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False))
+
+
 # ----------------------------------------------------------------------------------------------- commands
 
 
@@ -103,7 +193,23 @@ def run_evaluation(args: argparse.Namespace, with_ate: bool, with_rpe: bool) -> 
     if args.table:
         Path(args.table).write_text(text, encoding="utf-8")
         logger.info("Wrote the summary table %s", args.table)
-    if not args.quiet and not args.table:
+    if args.json:
+        output = {
+            "command": args.command,
+            "reference": _trajectory_dict(reference, args.ref),
+            "aligned": not args.no_align,
+            "results": _table_records(table),
+        }
+        if alignments and not args.no_align:
+            output["alignments"] = [_alignment_dict(alignment) for alignment in alignments if alignment is not None]
+        written = {
+            "table": args.table,
+            "output_dir": args.output_dir,
+            "figures": args.figures,
+            "report": args.report,
+        }
+        output["files"] = {key: value for key, value in written.items() if value}
+    elif not args.quiet and not args.table:
         print(_console_table(table))
 
     if args.output_dir:
@@ -122,6 +228,8 @@ def run_evaluation(args: argparse.Namespace, with_ate: bool, with_rpe: bool) -> 
             plot_settings=load_plot_settings(args.plot_settings),
             figures=not args.no_report_figures,
         )
+    if args.json:
+        _print_json(output)
     return 0
 
 
@@ -176,10 +284,12 @@ def run_align(args: argparse.Namespace) -> int:
     if len(estimates) > 1 and args.output and not Path(args.output).is_dir():
         raise CommandError("Several trajectories are aligned: give a directory as output.")
 
+    results = []
     for estimate in estimates:
         alignment = tpy.estimate_alignment(estimate, reference, settings)
         aligned = tpy.apply_alignment(estimate, alignment)
-        if not args.quiet:
+        result = {"trajectory": estimate.name, **_alignment_dict(alignment)}
+        if not args.json and not args.quiet:
             print(f"{estimate.name}:")
             for line in (
                 alignment.position_parameters.to_string_list() + alignment.rotation_parameters.to_string_list()
@@ -190,8 +300,13 @@ def run_align(args: argparse.Namespace) -> int:
             path = output / f"{_safe_name(estimate.name)}_aligned{_suffix(args.to)}" if output.is_dir() else output
             write_trajectory(aligned, str(path), format=args.to)
             logger.info("Wrote %s", path)
+            result["output"] = str(path)
         if args.parameters:
             alignment.to_file(args.parameters)
+            result["parameter_file"] = args.parameters
+        results.append(result)
+    if args.json:
+        _print_json({"command": "align", "reference": _trajectory_dict(reference, args.ref), "results": results})
     return 0
 
 
@@ -203,27 +318,41 @@ def run_convert(args: argparse.Namespace) -> int:
     if len(trajectories) > 1 and not output.is_dir():
         raise CommandError("Several trajectories are converted: give an existing directory as output.")
     suffix = _suffix(args.to)
+    written = []
     for trajectory in trajectories:
         if args.epsg is not None:
             trajectory.positions.to_epsg(args.epsg, inplace=True)
         path = output / f"{_safe_name(trajectory.name)}{suffix}" if output.is_dir() else output
         write_trajectory(trajectory, str(path), format=args.to)
-        if not args.quiet:
+        written.append({"trajectory": trajectory.name, "output": str(path), "format": args.to})
+        if not args.json and not args.quiet:
             print(f"Wrote {path}")
+    if args.json:
+        _print_json({"command": "convert", "results": written})
     return 0
 
 
 def run_info(args: argparse.Namespace) -> int:
     from trajectopy.io.rosbag import is_ros_bag, list_topics
 
+    files = []
     for path in args.files:
+        entry: dict = {"file": path}
         if is_ros_bag(path) and Path(path).exists():
             topics = list_topics(path)
-            print(f"{path}: {len(topics)} topic(s) with a supported message type")
-            for topic, msgtype in topics.items():
-                print(f"  {topic}  [{msgtype}]")
-        for trajectory in load_trajectories(path, args.topic, args.format):
-            print(trajectory)
+            entry["topics"] = [{"topic": topic, "type": msgtype} for topic, msgtype in topics.items()]
+            if not args.json:
+                print(f"{path}: {len(topics)} topic(s) with a supported message type")
+                for topic, msgtype in topics.items():
+                    print(f"  {topic}  [{msgtype}]")
+        trajectories = load_trajectories(path, args.topic, args.format)
+        entry["trajectories"] = [_trajectory_dict(trajectory) for trajectory in trajectories]
+        if not args.json:
+            for trajectory in trajectories:
+                print(trajectory)
+        files.append(entry)
+    if args.json:
+        _print_json({"command": "info", "files": files})
     return 0
 
 
@@ -248,6 +377,11 @@ def _add_reference_arguments(parser: argparse.ArgumentParser) -> None:
 def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--quiet", "-q", action="store_true", help="Print only warnings and errors")
     parser.add_argument("--verbose", action="store_true", help="Print debug messages")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the results as a single JSON document to stdout (log messages go to stderr)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -319,6 +453,13 @@ def _table_format(args: argparse.Namespace) -> str:
     return {".md": "markdown", ".tex": "latex"}.get(suffix, "csv")
 
 
+def _report_error(args: argparse.Namespace, message: str) -> None:
+    if getattr(args, "json", False):
+        _print_json({"command": args.command, "error": message})
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+
+
 def run(argv: Sequence[str]) -> int:
     """Runs a subcommand. Returns the exit code."""
     args = build_parser().parse_args(argv)
@@ -342,12 +483,12 @@ def run(argv: Sequence[str]) -> int:
         if args.command == "info":
             return run_info(args)
     except CommandError as error:
-        print(f"Error: {error}", file=sys.stderr)
+        _report_error(args, str(error))
         return 2
     except Exception as error:
         if args.verbose:
             raise
-        print(f"Error: {error} (run with --verbose for details)", file=sys.stderr)
+        _report_error(args, f"{error} (run with --verbose for details)")
         return 1
     build_parser().print_help()
     return 2

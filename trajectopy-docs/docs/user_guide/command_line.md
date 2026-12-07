@@ -80,6 +80,7 @@ trajectopy info recording.bag
 | `--format FORMAT` | Format of the trajectory files: `auto` (default), `trajectopy`, `tum`, `kitti` or `euroc` |
 | `--quiet`, `-q` | Print only warnings and errors |
 | `--verbose` | Print debug messages and the traceback of errors (except invalid input) |
+| `--json` | Print the results as one JSON document instead of text, see [JSON Output](#json-output) |
 
 ### `ate`, `rpe` and `evaluate`
 
@@ -141,3 +142,26 @@ existing directory as `--output`.
 ### `info`
 
 `info` has only the options of all commands.
+
+## JSON Output
+
+With `--json`, a command prints a single JSON document to stdout instead of text, e.g. for scripts, other
+programs or AI agents. Log messages still go to stderr (`--quiet` suppresses them), so stdout can be parsed
+directly:
+
+```console
+trajectopy ate orb.traj --ref gt.traj --no-ci --json 2>/dev/null | jq '.results[0]["pos_rms [m]"]'
+```
+
+| Command | Content |
+| --- | --- |
+| `ate`, `rpe`, `evaluate` | `reference` (file and summary of the reference), `aligned`, `results` (one object per row of the [summary table](../api/evaluation.md#trajectopy.summary_table), with its column names as keys), `alignments` (unless `--no-align`), `files` (the files written with `--table`, `--output-dir`, `--figures` and `--report`) |
+| `align` | `reference` and `results`: per trajectory its name, the alignment's `name`, `converged` and `parameters`, and the written `output` and `parameter_file` |
+| `convert` | `results`: per trajectory its name, the written `output` and the `format` |
+| `info` | `files`: per file its `trajectories` (`name`, `poses`, `has_orientation`, `epsg`, `length [m]`, `data_rate [Hz]`, `index`) and, for a ROS bag, its `topics` |
+
+Every document has the key `command`. Alignment parameters are given as `name`, `value`, `std` (standard deviation)
+and `unit`; rotations are in degrees, translations and lever arms in meters, the time shift in seconds, the scale
+without unit. Values that are not available, e.g. rotation deviations of trajectories without orientations, are
+`null`. An error is printed as `{"command": "...", "error": "..."}` on stdout, with the same exit code as
+without `--json`.

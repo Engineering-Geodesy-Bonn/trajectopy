@@ -107,3 +107,58 @@ def test_unknown_time_format_is_reported(tmp_path):
 
     with pytest.raises(ValueError, match="Unknown #time_format"):
         Trajectory.from_file(path)
+
+
+def _run_json(argv, capsys) -> tuple[int, dict]:
+    import json
+
+    code = run([*argv, "--json"])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_evaluate_json(tmp_path, capsys):
+    table = tmp_path / "summary.csv"
+    code, data = _run_json(["evaluate", ESTIMATE, "--ref", REFERENCE, "--no-ci", "--table", str(table)], capsys)
+    assert code == 0
+    assert data["command"] == "evaluate" and data["aligned"] is True
+    assert data["reference"]["name"] == "KITTI Ground Truth" and data["reference"]["poses"] == 4541
+    (result,) = data["results"]
+    assert result["name"] == "KITTI ORB vs. KITTI Ground Truth"
+    assert result["poses"] == 4541 and isinstance(result["poses"], int)
+    assert result["pos_rms [m]"] > 0 and result["pos_drift_unit"] == "%"
+    (alignment,) = data["alignments"]
+    assert alignment["converged"] is True
+    assert {parameter["unit"] for parameter in alignment["parameters"]} == {"m", "deg"}
+    assert data["files"] == {"table": str(table)} and table.exists()
+
+
+def test_ate_json_without_alignment(capsys):
+    code, data = _run_json(["ate", ESTIMATE, "--ref", REFERENCE, "--no-ci", "--no-align"], capsys)
+    assert code == 0
+    assert data["aligned"] is False and "alignments" not in data
+    assert "pos_drift" not in data["results"][0]
+
+
+def test_align_convert_and_info_json(tmp_path, capsys):
+    output = tmp_path / "aligned.tum"
+    code, data = _run_json(["align", ESTIMATE, "--ref", REFERENCE, "-o", str(output), "--to", "tum"], capsys)
+    assert code == 0
+    (result,) = data["results"]
+    assert result["trajectory"] == "KITTI ORB" and result["output"] == str(output) and result["parameters"]
+
+    kitti = tmp_path / "poses.kitti"
+    code, data = _run_json(["convert", REFERENCE, "--to", "kitti", "-o", str(kitti)], capsys)
+    assert code == 0 and data["results"] == [
+        {"trajectory": "KITTI Ground Truth", "output": str(kitti), "format": "kitti"}
+    ]
+
+    code, data = _run_json(["info", REFERENCE], capsys)
+    assert code == 0
+    (trajectory,) = data["files"][0]["trajectories"]
+    assert trajectory["poses"] == 4541 and trajectory["has_orientation"] is True
+
+
+def test_json_errors(capsys):
+    code, data = _run_json(["ate", "missing.traj", "--ref", REFERENCE], capsys)
+    assert code == 2
+    assert data == {"command": "ate", "error": "File not found: missing.traj"}

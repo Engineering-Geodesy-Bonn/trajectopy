@@ -4,6 +4,15 @@ All notable changes to trajectopy from version 7 on are documented here. traject
 [semantic versioning](https://semver.org); see the
 [API policy](https://gereon-t.github.io/trajectopy/api_policy/) for what is covered by it.
 
+## Unreleased
+
+### New features
+
+- **JSON output of the command line**: with `--json`, every command (`ate`, `rpe`, `evaluate`, `align`,
+  `convert`, `info`) prints a single JSON document to stdout instead of text, e.g. for scripts and AI agents.
+  Errors are printed as `{"command": ..., "error": ...}` with the usual exit code. See
+  [JSON Output](https://gereon-t.github.io/trajectopy/user_guide/command_line/#json-output).
+
 ## 7.0.0
 
 Version 7 settles the public API, so that it can grow without breaking changes. It defines which names are
